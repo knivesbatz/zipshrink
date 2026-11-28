@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="token" content="{{TOKEN}}">
+<title>Arr List Server</title>
+<link rel="icon" href="/favicon.ico" type="image/svg+xml">
+<style>
+:root {
+  --bg: #f4f5f7; --card: #ffffff; --text: #16181d; --muted: #5d6472; --line: #e2e5ea;
+  --field: #f7f8fa; --accent: #2563eb; --accent-text: #ffffff; --accent-soft: #e8efff;
+  --ok: #15803d; --ok-soft: #e7f6ec; --warn: #a16207; --warn-soft: #fdf5e1;
+  --bad: #b91c1c; --bad-soft: #fdecec; --shadow: 0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.08);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1115; --card: #181b21; --text: #e8eaee; --muted: #9aa1ad; --line: #2a2f38;
+    --field: #11141a; --accent: #4f8bff; --accent-text: #ffffff; --accent-soft: #1b2740;
+    --ok: #4ade80; --ok-soft: #13291c; --warn: #facc15; --warn-soft: #2b2611;
+    --bad: #f87171; --bad-soft: #2e1617; --shadow: none;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+.wrap { max-width: 940px; margin: 0 auto; padding: 20px 16px 60px; }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+.brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.logo { width: 38px; height: 38px; border-radius: 9px; background: var(--accent); display: grid; place-items: center; flex: none; }
+h1 { font-size: 20px; margin: 0; letter-spacing: -.01em; }
+.sub { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+button { font: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--line); background: var(--card);
+  color: var(--text); padding: 7px 14px; font-weight: 550; }
+button:hover { border-color: var(--muted); }
+button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+button.danger { color: var(--bad); }
+button.danger:hover { border-color: var(--bad); }
+button:disabled { opacity: .6; cursor: default; }
+.pill { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; padding: 4px 10px;
+  border-radius: 999px; background: var(--ok-soft); color: var(--ok); }
+.pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow);
+  padding: 18px 20px; margin-bottom: 16px; }
+h2 { font-size: 17px; margin: 0 0 4px; display: flex; align-items: center; gap: 10px; }
+.step { width: 26px; height: 26px; border-radius: 50%; background: var(--accent-soft); color: var(--accent);
+  display: inline-grid; place-items: center; font-size: 14px; font-weight: 700; flex: none; }
+.hint { color: var(--muted); margin: 0 0 14px; font-size: 14px; }
+.where { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.where label { display: block; border: 1.5px solid var(--line); border-radius: 10px; padding: 12px 14px; cursor: pointer; }
+.where label:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.where input { accent-color: var(--accent); margin: 0 6px 0 0; }
+.where b { font-size: 14.5px; }
+.where small { display: block; color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+.note { font-size: 13px; padding: 9px 12px; border-radius: 8px; margin-top: 12px; }
+.note.warn { background: var(--warn-soft); color: var(--warn); }
+.note.info { background: var(--accent-soft); color: var(--text); }
+.list { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
+.list-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 8px; }
+.list-title { font-weight: 650; }
+.tag { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; padding: 2px 7px;
+  border-radius: 5px; background: var(--accent-soft); color: var(--accent); }
+.tag.opt { background: var(--warn-soft); color: var(--warn); }
+.meta { color: var(--muted); font-size: 13px; }
+.fetch { font-size: 12.5px; font-weight: 600; margin-left: auto; }
+.fetch.ok { color: var(--ok); }
+.fetch.never { color: var(--muted); font-weight: 500; }
+.desc { color: var(--muted); font-size: 13px; margin: -4px 0 8px; }
+.url { display: flex; gap: 8px; }
+.url input { flex: 1; min-width: 0; font: 13.5px/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--field); color: var(--text); }
+.url button { flex: none; min-width: 84px; }
+.url button.copied { background: var(--ok); border-color: var(--ok); color: #fff; }
+ol.how { margin: 14px 0 0; padding-left: 22px; font-size: 14px; }
+ol.how li { margin: 4px 0; }
+.k { font-weight: 600; background: var(--field); border: 1px solid var(--line); border-radius: 5px; padding: 0 5px; white-space: nowrap; }
+details { margin-top: 2px; }
+summary { cursor: pointer; font-weight: 600; font-size: 14.5px; }
+table { width: 100%; border-collapse: collapse; font-size: 13.5px; margin-top: 10px; }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; font-size: 12.5px; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.copy-link { padding: 3px 9px; font-size: 12.5px; }
+.bad { color: var(--bad); }
+.log { max-height: 260px; overflow: auto; font: 12.5px/1.6 ui-monospace, Consolas, monospace; background: var(--field);
+  border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+.log .row { white-space: nowrap; }
+.log .ok { color: var(--ok); } .log .no { color: var(--bad); }
+.empty { text-align: center; padding: 30px 10px; }
+.empty h2 { justify-content: center; }
+.banner { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; place-items: center; padding: 16px; z-index: 10; }
+.banner.show { display: grid; }
+.banner .card { max-width: 440px; text-align: center; }
+.scroll { overflow-x: auto; }
+@media (max-width: 680px) {
+  .where { grid-template-columns: 1fr; }
+  .fetch { margin-left: 0; width: 100%; }
+  .card { padding: 16px 14px; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo"><svg width="22" height="22" viewBox="0 0 32 32"><path d="M6 10h20M6 16h20M6 22h13" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg></div>
+      <div style="min-width:0">
+        <h1>Arr List Server</h1>
+        <div class="sub" id="folder">Loading…</div>
+      </div>
+    </div>
+    <div class="actions">
+      <span class="pill" id="status">Sharing</span>
+      <button id="rescan" title="Read the folder again after adding or changing files">Rescan folder</button>
+      <button id="stop" class="danger">Stop sharing</button>
+    </div>
+  </header>
+
+  <div id="main"></div>
+</div>
+
+<div class="banner" id="banner"><div class="card">
+  <h2 style="justify-content:center">Not sharing any more</h2>
+  <p class="hint" style="margin:6px 0 0">Sonarr and Radarr can't reach the lists now. You can close this tab.<br>To share again, double-click <b>ArrListServer.exe</b>.</p>
+</div></div>
+
+<script>
+"use strict";
+const TOKEN = document.querySelector('meta[name=token]').content;
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let state = null, lastJSON = "", clockSkew = 0;
+let where = "local";
+try { where = localStorage.getItem("where") || "local"; } catch (e) {}
+
+const GROUP = {
+  main:     { tag: "Main",            desc: "All your regular files merged into one list, duplicates removed." },
+  optional: { tag: "Optional",        desc: "Only the series_level_optional files, merged." },
+  both:     { tag: "Main + optional", desc: "Everything in one list. Use this instead of adding Main and Optional separately." },
+};
+
+function host() {
+  if (!state) return "localhost";
+  if (where === "lan") return state.lanIP || "YOUR-PC-IP";
+  if (where === "docker") return "host.docker.internal";
+  return "localhost";
+}
+const urlFor = l => `http://${host()}:${state.port}/${l.path}`;
+const fmt = n => n.toLocaleString();
+const unit = (kind, n) => kind === "sonarr" ? (n === 1 ? "show" : "shows") : (n === 1 ? "movie" : "movies");
+
+function ago(t) {
+  const s = Math.max(0, Math.round((Date.now() + clockSkew - new Date(t)) / 1000));
+  if (s < 10) return "just now";
+  if (s < 60) return s + " sec ago";
+  if (s < 3600) return Math.round(s / 60) + " min ago";
+  if (s < 86400) return Math.round(s / 3600) + " h ago";
+  return new Date(t).toLocaleString();
+}
+function fetchBadge(l) {
+  if (!l.lastFetch) return `<span class="fetch never">Not fetched yet</span>`;
+  const f = l.lastFetch;
+  return `<span class="fetch ok">✓ Fetched by ${esc(f.agent === "unknown" ? f.client : f.agent)} <span data-ago="${esc(f.time)}">${ago(f.time)}</span></span>`;
+}
+function urlRow(l) {
+  return `<div class="url"><input readonly value="${esc(urlFor(l))}" aria-label="URL for ${esc(l.name)}" onclick="this.select()">
+    <button class="primary" data-copy="${esc(urlFor(l))}">Copy</button></div>`;
+}
+function listCard(l) {
+  const g = GROUP[l.group];
+  return `<div class="list">
+    <div class="list-head">
+      <span class="tag ${l.group === "optional" ? "opt" : ""}">${g.tag}</span>
+      <span class="list-title">${esc(l.name)}</span>
+      <span class="meta">${fmt(l.count)} ${unit(l.kind, l.count)} · from ${l.files} file${l.files === 1 ? "" : "s"}</span>
+      ${fetchBadge(l)}
+    </div>
+    <div class="desc">${g.desc}</div>
+    ${urlRow(l)}
+  </div>`;
+}
+
+function render() {
+  const s = state;
+  $("#folder").textContent = "Sharing lists from: " + s.dir;
+  $("#status").textContent = "Sharing on port " + s.port;
+  const sonarr = s.combined.filter(l => l.kind === "sonarr");
+  const radarr = s.combined.filter(l => l.kind === "radarr");
+  let h = "";
+
+  if (!s.files.length) {
+    h += `<div class="card empty">
+      <h2>No list files found</h2>
+      <p class="hint">Put <b>ArrListServer.exe</b> in the same folder as your <b>sonarr_*.json</b> and <b>radarr_*.json</b> files
+      (or the .zip files they came in), then double-click it again, or add the files to this folder and click <b>Rescan folder</b>.</p>
+      <div class="sub">This folder: ${esc(s.dir)}</div>
+    </div>`;
+  } else {
+    h += `<div class="card">
+      <h2><span class="step">1</span>Where is Sonarr / Radarr running?</h2>
+      <p class="hint">Pick one. The links below change to match.</p>
+      <div class="where">
+        ${[["local","On this computer","Installed normally on this PC"],
+           ["lan","On another device or NAS",`Uses this PC's network address${s.lanIP ? " (" + esc(s.lanIP) + ")" : ""}`],
+           ["docker","In Docker on this computer","Uses host.docker.internal"]]
+          .map(([v,t,d]) => `<label><input type="radio" name="where" value="${v}" ${where===v?"checked":""}><b>${t}</b><small>${d}</small></label>`).join("")}
+      </div>
+      ${where === "lan" && !s.lanIP ? `<div class="note warn">Couldn't find this computer's network address. Replace YOUR-PC-IP with it (Windows: run <b>ipconfig</b>, look for “IPv4 Address”).</div>` : ""}
+      ${where === "lan" && s.otherIPs && s.otherIPs.length ? `<div class="note info">If that doesn't work from your other device, this computer also has: ${s.otherIPs.map(esc).join(", ")}.</div>` : ""}
+      ${where === "lan" ? `<div class="note info">If Windows asked about the firewall when this started, it must be <b>allowed</b> for other devices to connect.</div>` : ""}
+    </div>`;
+
+    if (sonarr.length) {
+      h += `<div class="card">
+        <h2><span class="step">2</span>Add to Sonarr</h2>
+        <p class="hint">${sonarr.length > 1
+          ? "Want main <i>and</i> optional? Either add the <b>Main</b> and <b>Optional</b> links as two lists, or just add the one <b>Main + optional</b> link."
+          : "Copy this link into Sonarr."}</p>
+        ${sonarr.map(listCard).join("")}
+        <ol class="how">
+          <li>In Sonarr open <span class="k">Settings</span> → <span class="k">Import Lists</span> and click <span class="k">+</span>.</li>
+          <li>Under <b>Advanced List</b>, choose <span class="k">Custom List</span>.</li>
+          <li>Set <b>Monitor</b> to <span class="k">None</span> <b>first</b>, so Sonarr doesn't start searching for thousands of episodes.</li>
+          <li>Choose a <b>Root Folder</b> and <b>Quality Profile</b>.</li>
+          <li>Click <b>Copy</b> above and paste into <b>List URL</b>. Click <span class="k">Test</span>, then <span class="k">Save</span>.</li>
+          ${sonarr.length > 1 ? `<li>For a second list (e.g. Optional), click <span class="k">+</span> again and repeat with that link.</li>` : ""}
+        </ol>
+      </div>`;
+    }
+    if (radarr.length) {
+      h += `<div class="card">
+        <h2><span class="step">${sonarr.length ? 3 : 2}</span>Add to Radarr</h2>
+        <p class="hint">Copy this link into Radarr.</p>
+        ${radarr.map(listCard).join("")}
+        <ol class="how">
+          <li>In Radarr open <span class="k">Settings</span> → <span class="k">Lists</span> and click <span class="k">+</span>.</li>
+          <li>Choose <span class="k">StevenLu Custom</span>.</li>
+          <li>Choose a <b>Root Folder</b> and <b>Quality Profile</b>. If you don't want downloads to start straight away, turn off monitoring/searching on add.</li>
+          <li>Click <b>Copy</b> above and paste into <b>URL</b>. Click <span class="k">Test</span>, then <span class="k">Save</span>.</li>
+        </ol>
+      </div>`;
+    }
+    h += `<div class="card">
+      <h2><span class="step">${1 + (sonarr.length ? 1 : 0) + (radarr.length ? 1 : 0) + 1}</span>Sync now</h2>
+      <p class="hint" style="margin:0">In Sonarr and in Radarr: <span class="k">System</span> → <span class="k">Tasks</span> → find <b>Import List Sync</b> and click its run button.
+      When a list shows a green <b class="fetch ok" style="margin:0">✓ Fetched</b> above, that app has read it.
+      Keep this program running until then, then click <b>Stop sharing</b>.</p>
+    </div>`;
+
+    h += `<div class="card">
+      <details><summary>Individual files (${s.files.length})</summary>
+      <p class="hint" style="margin:8px 0 0">Only needed if you want one channel on its own instead of the combined lists. Links use the choice in step 1.</p>
+      <div class="scroll"><table>
+        <tr><th>File</th><th>Type</th><th class="num">Entries</th><th>Last fetched</th><th></th></tr>
+        ${s.files.map(f => `<tr>
+          <td>${esc(f.name)}${f.source !== "folder" ? `<div class="meta">inside ${esc(f.source)}</div>` : ""}${f.warning ? `<div class="meta bad">${esc(f.warning)}</div>` : ""}</td>
+          <td>${f.kind === "sonarr" ? "Sonarr" : "Radarr"}${f.optional ? " · optional" : ""}</td>
+          <td class="num">${fmt(f.count)}</td>
+          <td class="meta">${f.lastFetch ? `<span data-ago="${esc(f.lastFetch.time)}">${ago(f.lastFetch.time)}</span>` : "never"}</td>
+          <td><button class="copy-link" data-copy="${esc(urlFor(f))}">Copy link</button></td></tr>`).join("")}
+      </table></div></details>
+    </div>`;
+  }
+
+  if (s.skipped.length) {
+    h += `<div class="card">
+      <h2 class="bad">${s.skipped.length} file${s.skipped.length === 1 ? " was" : "s were"} skipped</h2>
+      <p class="hint">These couldn't be read as a Sonarr/Radarr list, so they aren't shared. Fix them and click <b>Rescan folder</b>.</p>
+      <div class="scroll"><table><tr><th>File</th><th>Problem</th></tr>
+      ${s.skipped.map(k => `<tr><td>${esc(k.name)}${k.source !== "folder" ? `<div class="meta">inside ${esc(k.source)}</div>` : ""}</td><td>${esc(k.reason)}</td></tr>`).join("")}
+      </table></div>
+    </div>`;
+  }
+
+  h += `<div class="card">
+    <h2>Activity</h2>
+    <p class="hint">Every time Sonarr, Radarr or anything else asks for a list, it shows up here.</p>
+    <div class="log" id="log">${s.log.length ? s.log.slice().reverse().map(e => `<div class="row">
+      <span class="meta">${new Date(e.time).toLocaleTimeString()}</span>
+      &nbsp;<span class="${e.status === 200 ? "ok" : "no"}">${e.status === 200 ? "✓ sent" : "✗ refused"}</span>
+      &nbsp;${esc(e.path)} &nbsp;<span class="meta">to ${esc(e.agent === "unknown" ? "" : e.agent + " at ")}${esc(e.client)}</span></div>`).join("")
+      : `<span class="meta">Nothing yet. Run Import List Sync in Sonarr/Radarr.</span>`}</div>
+    <p class="meta" style="margin:10px 0 0">The links are also saved in <b>list_urls.txt</b> next to the program. Folder last scanned ${new Date(s.scannedAt).toLocaleTimeString()}.</p>
+  </div>`;
+
+  $("#main").innerHTML = h;
+}
+
+async function load() {
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    const txt = await r.text();
+    const s = JSON.parse(txt);
+    clockSkew = new Date(s.now) - Date.now();
+    const key = JSON.stringify({ ...s, now: 0 });
+    if (key !== lastJSON) { lastJSON = key; state = s; render(); }
+    $("#banner").classList.remove("show");
+  } catch (e) {
+    if (state) $("#banner").classList.add("show");
+  }
+}
+setInterval(load, 2000);
+setInterval(() => document.querySelectorAll("[data-ago]").forEach(el => el.textContent = ago(el.dataset.ago)), 5000);
+load();
+
+document.addEventListener("change", e => {
+  if (e.target.name === "where") {
+    where = e.target.value;
+    try { localStorage.setItem("where", where); } catch (err) {}
+    render();
+  }
+});
+document.addEventListener("click", async e => {
+  const b = e.target.closest("[data-copy]");
+  if (!b) return;
+  const text = b.dataset.copy;
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch (err) {
+    const t = document.createElement("textarea"); t.value = text; document.body.appendChild(t); t.select();
+    try { ok = document.execCommand("copy"); } catch (e2) {} t.remove();
+  }
+  const old = b.textContent;
+  b.textContent = ok ? "Copied!" : "Select & copy";
+  if (ok) b.classList.add("copied");
+  setTimeout(() => { b.textContent = old; b.classList.remove("copied"); }, 1500);
+});
+$("#rescan").onclick = async () => {
+  const b = $("#rescan"); b.disabled = true; b.textContent = "Scanning…";
+  try { const r = await fetch("/api/rescan", { method: "POST", headers: { "X-Token": TOKEN } }); if (r.status === 403) return location.reload(); lastJSON = ""; await load(); }
+  finally { b.disabled = false; b.textContent = "Rescan folder"; }
+};
+$("#stop").onclick = async () => {
+  if (!confirm("Stop sharing the lists?\n\nOnly do this after Sonarr/Radarr show ✓ Fetched. You can start again any time by double-clicking ArrListServer.exe.")) return;
+  try { const r = await fetch("/api/stop", { method: "POST", headers: { "X-Token": TOKEN } }); if (r.status === 403) return location.reload(); } catch (e) {}
+  $("#banner").classList.add("show");
+  state = null;
+};
+</script>
+</body>
+</html>

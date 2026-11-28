@@ -1,25 +1,30 @@
 // ArrListServer: shares the sonarr_*.json / radarr_*.json list files that sit
 // next to this program (loose or inside .zip files) over HTTP, so Sonarr's
-// "Custom List" and Radarr's "StevenLu Custom" import lists can read them.
+// "Custom List" and Radarr's "StevenLu Custom" import lists can read them,
+// and opens a control panel in the browser.
 //
-// Standard library only. Build for Windows with:
+// Standard library only. Build for Windows (no console window) with:
 //
-//	GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o ArrListServer.exe
+//	GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H windowsgui" -o ArrListServer.exe
 package main
 
 import (
 	"archive/zip"
-	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path"
 	"path/filepath"
@@ -27,16 +32,23 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
+//go:embed ui.html
+var uiHTML string
+
 const (
+	appName       = "ArrListServer"
+	appVersion    = "2.0"
 	firstPort     = 8787
 	portAttempts  = 100
-	maxFileBytes  = 200 << 20 // refuse absurdly large entries
+	maxFileBytes  = 200 << 20
 	summaryName   = "list_urls.txt"
 	optionalToken = "series_level_optional"
+	maxLog        = 300
 )
 
 type listKind string
@@ -46,120 +58,122 @@ const (
 	radarr listKind = "radarr"
 )
 
+// Groups of served lists.
+const (
+	groupMain     = "main"     // all regular files merged
+	groupOptional = "optional" // all optional files merged
+	groupBoth     = "both"     // main + optional merged
+	groupFile     = "file"     // a single file
+)
+
 type listFile struct {
-	Name     string            // served name, e.g. sonarr_kstw_2006_2007.json
-	Kind     listKind          // sonarr or radarr
-	Source   string            // where it came from, for messages
-	Body     []byte            // what gets served
-	Entries  []json.RawMessage // the valid entries
-	IDs      []string          // tvdbId / imdb_id per entry (same order)
-	Optional bool              // name contains series_level_optional
+	Name     string
+	Kind     listKind
+	Source   string // "folder", the zip name, or "combined"
+	Group    string
+	Files    int    // for combined lists: how many files went in
+	Warning  string // bad entries that were left out
+	Optional bool
+	Body     []byte
+	Entries  []json.RawMessage
+	IDs      []string
+}
+
+type skipped struct {
+	Name   string `json:"name"`
+	Source string `json:"source"`
+	Reason string `json:"reason"`
+}
+
+type fetchInfo struct {
+	Time   time.Time `json:"time"`
+	Client string    `json:"client"`
+	Agent  string    `json:"agent"`
+}
+
+type logEntry struct {
+	Time   time.Time `json:"time"`
+	Client string    `json:"client"`
+	Method string    `json:"method"`
+	Path   string    `json:"path"`
+	Status int       `json:"status"`
+	Agent  string    `json:"agent"`
+}
+
+type app struct {
+	dir   string
+	token string
+	stop  chan struct{}
+
+	mu        sync.Mutex
+	port      int
+	lanIP     string
+	otherIPs  []string
+	files     []*listFile // individual files, sorted
+	combined  []*listFile
+	served    map[string]*listFile
+	skips     []skipped
+	scannedAt time.Time
+	lastFetch map[string]fetchInfo
+	log       []logEntry
+	stopOnce  sync.Once
 }
 
 var (
 	listNameRe = regexp.MustCompile(`(?i)^(sonarr|radarr)_.+\.json$`)
 	imdbRe     = regexp.MustCompile(`^tt\d+$`)
-	stdin      = bufio.NewReader(os.Stdin)
-	nl         = "\n"
 )
 
 func main() {
-	if runtime.GOOS == "windows" {
-		nl = "\r\n"
-	}
-	if err := run(); err != nil {
-		fmt.Println()
-		fmt.Println("ERROR:", err)
-		pause()
-		os.Exit(1)
-	}
-}
+	noBrowser := flag.Bool("no-browser", false, "don't open the control panel in the browser")
+	flag.Parse()
 
-func run() error {
 	dir, err := programDir()
 	if err != nil {
-		return fmt.Errorf("could not work out which folder this program is in: %w", err)
+		fatal("Could not work out which folder this program is in:\n" + err.Error())
 	}
 
-	fmt.Println("Sonarr / Radarr list server")
-	fmt.Println("Looking for sonarr_*.json and radarr_*.json in:")
-	fmt.Println("  " + dir)
-	fmt.Println()
+	a := &app{dir: dir, token: randomToken(), stop: make(chan struct{}), lastFetch: map[string]fetchInfo{}}
 
-	files := scanFolder(dir)
-	if len(files) == 0 {
-		return errors.New("no usable sonarr_*.json or radarr_*.json files were found in this folder (or in .zip files in it).\n" +
-			"Put this program in the same folder as your list files and run it again")
-	}
-
-	includeOptional := false
-	if hasOptional(files) {
-		fmt.Println()
-		includeOptional = askYesNo("Include the \"series_level_optional\" files in the combined all_sonarr.json? [y/N]: ")
-	}
-
-	served := map[string]*listFile{} // URL path (without leading /) -> file
-	var combined []*listFile
-	for _, k := range []listKind{sonarr, radarr} {
-		if c := buildCombined(k, files, includeOptional); c != nil {
-			combined = append(combined, c)
-			served[c.Name] = c
+	ln, port, existing, err := listen(dir)
+	if existing != "" {
+		// Already running for this folder: just show its control panel again.
+		fmt.Println("Already running, opening the control panel:", existing)
+		if !*noBrowser {
+			openBrowser(existing)
 		}
+		return
 	}
-	for _, f := range files {
-		served[f.Name] = f
-	}
-
-	ln, port, err := listen()
 	if err != nil {
-		return err
+		fatal(err.Error())
 	}
+	a.port = port
+	a.rescan()
 
-	lanIP, otherIPs := detectLANIPs()
-	summary := buildSummary(port, lanIP, otherIPs, combined, files, includeOptional)
-
-	fmt.Println()
-	fmt.Print(summary)
-	summaryPath := filepath.Join(dir, summaryName)
-	if err := os.WriteFile(summaryPath, []byte(strings.ReplaceAll(summary, "\n", nl)), 0o644); err != nil {
-		fmt.Printf("(Could not save %s: %v)\n", summaryPath, err)
-	} else {
-		fmt.Printf("These URLs were also saved to: %s\n", summaryPath)
-	}
-	fmt.Println()
-	fmt.Println("Request log (each time Sonarr/Radarr fetches a list it shows up here):")
-
-	logs := startLogger()
-	srv := &http.Server{
-		Handler:           handler(served, logs),
-		ReadHeaderTimeout: 15 * time.Second,
-	}
+	srv := &http.Server{Handler: a, ReadHeaderTimeout: 15 * time.Second}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(ln) }()
 
-	sig := make(chan os.Signal, 1)
-	// Ctrl+C arrives as os.Interrupt. Closing the console window on Windows
-	// (and closing Terminal on Mac) arrives as SIGTERM / SIGHUP.
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	panel := fmt.Sprintf("http://localhost:%d/", port)
+	fmt.Println("Control panel:", panel)
+	if !*noBrowser {
+		openBrowser(panel)
+	}
 
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	select {
 	case err := <-serveErr:
-		return fmt.Errorf("the web server stopped unexpectedly: %w", err)
-	case s := <-sig:
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = srv.Shutdown(ctx)
-		cancel()
-		time.Sleep(50 * time.Millisecond) // let the last log lines print
-		fmt.Println()
-		fmt.Println("Stopped. Sonarr/Radarr can no longer reach the lists.")
-		if s == os.Interrupt {
-			pause()
-		}
+		fatal("The web server stopped unexpectedly:\n" + err.Error())
+	case <-sig:
+	case <-a.stop:
 	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = srv.Shutdown(ctx)
+	cancel()
+	fmt.Println("Stopped.")
 }
 
-// programDir is the folder containing the executable (not the working dir).
 func programDir() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -171,13 +185,83 @@ func programDir() (string, error) {
 	return filepath.Dir(exe), nil
 }
 
+func randomToken() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func openBrowser(u string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+	case "darwin":
+		cmd = exec.Command("open", u)
+	default:
+		cmd = exec.Command("xdg-open", u)
+	}
+	_ = cmd.Start()
+}
+
 // ---------------------------------------------------------------- scanning
 
-func scanFolder(dir string) []*listFile {
+// rescan reads the folder again and rebuilds every served list.
+func (a *app) rescan() {
+	files, skips := scanFolder(a.dir)
+	var combined []*listFile
+	for _, k := range []listKind{sonarr, radarr} {
+		var main, opt []*listFile
+		for _, f := range files {
+			if f.Kind != k {
+				continue
+			}
+			if f.Optional {
+				opt = append(opt, f)
+			} else {
+				main = append(main, f)
+			}
+		}
+		if len(main) > 0 {
+			combined = append(combined, merge("all_"+string(k)+".json", k, groupMain, main))
+		}
+		if len(opt) > 0 {
+			combined = append(combined, merge("all_"+string(k)+"_optional.json", k, groupOptional, opt))
+		}
+		if len(main) > 0 && len(opt) > 0 {
+			combined = append(combined, merge("all_"+string(k)+"_main_and_optional.json", k, groupBoth, append(append([]*listFile{}, main...), opt...)))
+		}
+	}
+	served := map[string]*listFile{}
+	for _, f := range combined {
+		served[f.Name] = f
+	}
+	for _, f := range files {
+		served[f.Name] = f
+	}
+	lan, others := detectLANIPs()
+
+	a.mu.Lock()
+	a.files, a.combined, a.served, a.skips = files, combined, served, skips
+	a.lanIP, a.otherIPs = lan, others
+	a.scannedAt = time.Now()
+	summary := a.summaryLocked()
+	a.mu.Unlock()
+
+	nl := "\n"
+	if runtime.GOOS == "windows" {
+		nl = "\r\n"
+	}
+	_ = os.WriteFile(filepath.Join(a.dir, summaryName), []byte(strings.ReplaceAll(summary, "\n", nl)), 0o644)
+	fmt.Printf("Scanned %s: %d files OK, %d skipped\n", a.dir, len(files), len(skips))
+}
+
+func scanFolder(dir string) ([]*listFile, []skipped) {
+	var files []*listFile
+	var skips []skipped
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		fmt.Println("  Could not read the folder:", err)
-		return nil
+		return nil, []skipped{{Name: dir, Source: "folder", Reason: "could not read the folder: " + err.Error()}}
 	}
 
 	var loose, zips []string
@@ -185,8 +269,7 @@ func scanFolder(dir string) []*listFile {
 		if e.IsDir() {
 			continue
 		}
-		name := e.Name()
-		switch {
+		switch name := e.Name(); {
 		case listNameRe.MatchString(name):
 			loose = append(loose, name)
 		case strings.EqualFold(filepath.Ext(name), ".zip"):
@@ -196,41 +279,34 @@ func scanFolder(dir string) []*listFile {
 	sort.Strings(loose)
 	sort.Strings(zips)
 
-	var files []*listFile
-	seen := map[string]string{} // lower-case name -> source
-	add := func(name, source string, data []byte) {
-		key := strings.ToLower(name)
-		if prev, ok := seen[key]; ok {
-			fmt.Printf("  SKIPPED  %-52s duplicate name, already loaded from %s\n", name+" ("+source+")", prev)
+	seen := map[string]string{}
+	add := func(name, source string, data []byte, readErr error) {
+		if readErr != nil {
+			skips = append(skips, skipped{name, source, readErr.Error()})
 			return
 		}
-		f, msg := parseList(name, source, data)
+		key := strings.ToLower(name)
+		if prev, ok := seen[key]; ok {
+			skips = append(skips, skipped{name, source, "a file with the same name was already loaded from " + where(prev)})
+			return
+		}
+		f, reason := parseList(name, source, data)
 		if f == nil {
-			fmt.Printf("  SKIPPED  %-52s %s\n", displayName(name, source), msg)
+			skips = append(skips, skipped{name, source, reason})
 			return
 		}
 		seen[key] = source
 		files = append(files, f)
-		line := fmt.Sprintf("  OK       %-52s %d %s", displayName(name, source), len(f.Entries), unit(f.Kind, len(f.Entries)))
-		if msg != "" {
-			line += "  (" + msg + ")"
-		}
-		fmt.Println(line)
 	}
 
 	for _, name := range loose {
-		data, err := readLimited(filepath.Join(dir, name))
-		if err != nil {
-			fmt.Printf("  SKIPPED  %-52s could not read file: %v\n", name, err)
-			continue
-		}
-		add(name, "folder", data)
+		data, err := readFileCapped(filepath.Join(dir, name))
+		add(name, "folder", data, err)
 	}
-
 	for _, zname := range zips {
 		zr, err := zip.OpenReader(filepath.Join(dir, zname))
 		if err != nil {
-			fmt.Printf("  SKIPPED  %-52s not a readable zip file: %v\n", zname, err)
+			skips = append(skips, skipped{zname, "folder", "not a readable zip file: " + err.Error()})
 			continue
 		}
 		for _, zf := range zr.File {
@@ -242,11 +318,7 @@ func scanFolder(dir string) []*listFile {
 				continue
 			}
 			data, err := readZipEntry(zf)
-			if err != nil {
-				fmt.Printf("  SKIPPED  %-52s could not read from zip: %v\n", displayName(base, zname), err)
-				continue
-			}
-			add(base, zname, data)
+			add(base, zname, data, err)
 		}
 		zr.Close()
 	}
@@ -255,35 +327,25 @@ func scanFolder(dir string) []*listFile {
 		if files[i].Kind != files[j].Kind {
 			return files[i].Kind == sonarr
 		}
+		if files[i].Optional != files[j].Optional {
+			return !files[i].Optional
+		}
 		return strings.ToLower(files[i].Name) < strings.ToLower(files[j].Name)
 	})
-	return files
+	return files, skips
 }
 
-func displayName(name, source string) string {
+func where(source string) string {
 	if source == "folder" {
-		return name
+		return "the folder"
 	}
-	return name + " (in " + source + ")"
+	return source
 }
 
-func unit(k listKind, n int) string {
-	if k == sonarr {
-		if n == 1 {
-			return "show"
-		}
-		return "shows"
-	}
-	if n == 1 {
-		return "movie"
-	}
-	return "movies"
-}
-
-func readLimited(p string) ([]byte, error) {
+func readFileCapped(p string) ([]byte, error) {
 	f, err := os.Open(p)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("could not read file: %w", err)
 	}
 	defer f.Close()
 	return readCapped(f)
@@ -291,11 +353,11 @@ func readLimited(p string) ([]byte, error) {
 
 func readZipEntry(zf *zip.File) ([]byte, error) {
 	if zf.Flags&0x1 != 0 {
-		return nil, errors.New("file is password-protected")
+		return nil, errors.New("the file in the zip is password-protected")
 	}
 	rc, err := zf.Open()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("could not read from zip: %w", err)
 	}
 	defer rc.Close()
 	return readCapped(rc)
@@ -304,7 +366,7 @@ func readZipEntry(zf *zip.File) ([]byte, error) {
 func readCapped(r io.Reader) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxFileBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("could not read file: %w", err)
 	}
 	if len(data) > maxFileBytes {
 		return nil, fmt.Errorf("file is larger than %d MB", maxFileBytes>>20)
@@ -313,24 +375,20 @@ func readCapped(r io.Reader) ([]byte, error) {
 }
 
 // parseList validates a list file. It returns nil and a reason if the file is
-// unusable. A file with some bad entries is kept, minus those entries, and the
-// returned message says how many were dropped.
+// unusable. A file with some bad entries is kept, minus those entries.
 func parseList(name, source string, data []byte) (*listFile, string) {
 	kind := sonarr
 	if strings.HasPrefix(strings.ToLower(name), "radarr") {
 		kind = radarr
 	}
-	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")) // UTF-8 BOM
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 
 	var raw []json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, describeJSONError(data, err)
 	}
-
 	f := &listFile{
-		Name:     name,
-		Kind:     kind,
-		Source:   source,
+		Name: name, Kind: kind, Source: source, Group: groupFile, Files: 1,
 		Optional: strings.Contains(strings.ToLower(name), optionalToken),
 	}
 	var firstBad string
@@ -347,7 +405,6 @@ func parseList(name, source string, data []byte) (*listFile, string) {
 		f.Entries = append(f.Entries, r)
 		f.IDs = append(f.IDs, id)
 	}
-
 	if len(raw) > 0 && len(f.Entries) == 0 {
 		want := `{"title": "...", "tvdbId": 12345}`
 		if kind == radarr {
@@ -355,18 +412,16 @@ func parseList(name, source string, data []byte) (*listFile, string) {
 		}
 		return nil, fmt.Sprintf("no valid %s entries (%s). Expected items like %s", kind, firstBad, want)
 	}
-
-	msg := ""
+	if f.Entries == nil {
+		f.Entries = []json.RawMessage{}
+	}
 	if bad == 0 {
 		f.Body = data
 	} else {
 		f.Body, _ = json.Marshal(f.Entries)
-		msg = fmt.Sprintf("WARNING: %d bad %s left out, first: %s", bad, plural(bad, "entry", "entries"), firstBad)
+		f.Warning = fmt.Sprintf("%d bad %s left out (first: %s)", bad, plural(bad, "entry", "entries"), firstBad)
 	}
-	if len(raw) == 0 {
-		msg = "empty list"
-	}
-	return f, msg
+	return f, ""
 }
 
 func validateEntry(kind listKind, r json.RawMessage) (id, problem string) {
@@ -379,11 +434,11 @@ func validateEntry(kind listKind, r json.RawMessage) (id, problem string) {
 		return "", `has no "title" text`
 	}
 	if kind == sonarr {
-		var n json.Number
 		v, ok := obj["tvdbId"]
 		if !ok {
 			return "", `has no "tvdbId"`
 		}
+		var n json.Number
 		if json.Unmarshal(v, &n) != nil {
 			return "", fmt.Sprintf(`has a "tvdbId" that is not a number (%s)`, v)
 		}
@@ -393,11 +448,11 @@ func validateEntry(kind listKind, r json.RawMessage) (id, problem string) {
 		}
 		return n.String(), ""
 	}
-	var imdb string
 	v, ok := obj["imdb_id"]
 	if !ok {
 		return "", `has no "imdb_id"`
 	}
+	var imdb string
 	if json.Unmarshal(v, &imdb) != nil || !imdbRe.MatchString(imdb) {
 		return "", fmt.Sprintf(`has an "imdb_id" that doesn't look like "tt1234567" (%s)`, v)
 	}
@@ -409,7 +464,7 @@ func describeJSONError(data []byte, err error) string {
 	var typ *json.UnmarshalTypeError
 	switch {
 	case len(bytes.TrimSpace(data)) == 0:
-		return "file is empty"
+		return "the file is empty"
 	case errors.As(err, &syn):
 		line := 1 + bytes.Count(data[:min(int(syn.Offset), len(data))], []byte("\n"))
 		return fmt.Sprintf("broken JSON near line %d: %v", line, syn)
@@ -427,38 +482,11 @@ func plural(n int, one, many string) string {
 	return many
 }
 
-func hasOptional(files []*listFile) bool {
-	for _, f := range files {
-		if f.Optional {
-			return true
-		}
-	}
-	return false
-}
-
-func askYesNo(prompt string) bool {
-	fmt.Print(prompt)
-	line, _ := stdin.ReadString('\n')
-	ans := strings.ToLower(strings.TrimSpace(line))
-	yes := ans == "y" || ans == "yes"
-	if yes {
-		fmt.Println("  -> Yes, optional files will be included.")
-	} else {
-		fmt.Println("  -> No, optional files are left out of the combined list (still available on their own).")
-	}
-	return yes
-}
-
-// buildCombined merges every file of one kind, removing duplicate IDs.
-func buildCombined(kind listKind, files []*listFile, includeOptional bool) *listFile {
-	c := &listFile{Name: "all_" + string(kind) + ".json", Kind: kind, Source: "combined"}
+// merge combines files into one list, removing duplicate IDs (first one wins).
+func merge(name string, kind listKind, group string, files []*listFile) *listFile {
+	c := &listFile{Name: name, Kind: kind, Source: "combined", Group: group, Files: len(files), Entries: []json.RawMessage{}}
 	seen := map[string]bool{}
-	used := 0
 	for _, f := range files {
-		if f.Kind != kind || (f.Optional && !includeOptional) {
-			continue
-		}
-		used++
 		for i, e := range f.Entries {
 			if seen[f.IDs[i]] {
 				continue
@@ -468,32 +496,41 @@ func buildCombined(kind listKind, files []*listFile, includeOptional bool) *list
 			c.IDs = append(c.IDs, f.IDs[i])
 		}
 	}
-	if used == 0 {
-		return nil
-	}
-	if c.Entries == nil {
-		c.Entries = []json.RawMessage{}
-	}
 	c.Body, _ = json.Marshal(c.Entries)
-	c.Source = fmt.Sprintf("%d files", used)
 	return c
 }
 
 // ---------------------------------------------------------------- network
 
-func listen() (net.Listener, int, error) {
+// listen opens the first free port. If a port is taken by this same program
+// serving this same folder, it returns that instance's control panel URL.
+func listen(dir string) (net.Listener, int, string, error) {
 	var lastErr error
 	for p := firstPort; p < firstPort+portAttempts; p++ {
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", p))
 		if err == nil {
-			if p != firstPort {
-				fmt.Printf("\nPort %d is already in use, using port %d instead.\n", firstPort, p)
-			}
-			return ln, p, nil
+			return ln, p, "", nil
 		}
 		lastErr = err
+		if isOurs(p, dir) {
+			return nil, 0, fmt.Sprintf("http://localhost:%d/", p), nil
+		}
 	}
-	return nil, 0, fmt.Errorf("could not open any port between %d and %d: %v", firstPort, firstPort+portAttempts-1, lastErr)
+	return nil, 0, "", fmt.Errorf("Could not open any network port between %d and %d.\n%v", firstPort, firstPort+portAttempts-1, lastErr)
+}
+
+func isOurs(port int, dir string) bool {
+	c := http.Client{Timeout: 700 * time.Millisecond}
+	resp, err := c.Get(fmt.Sprintf("http://127.0.0.1:%d/api/ping", port))
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	var p struct{ App, Dir string }
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&p) != nil {
+		return false
+	}
+	return p.App == appName && strings.EqualFold(filepath.Clean(p.Dir), filepath.Clean(dir))
 }
 
 // detectLANIPs returns this computer's main LAN IPv4 address plus any others.
@@ -507,7 +544,6 @@ func detectLANIPs() (string, []string) {
 		}
 		c.Close()
 	}
-
 	var others []string
 	ifaces, _ := net.Interfaces()
 	for _, ifc := range ifaces {
@@ -515,8 +551,8 @@ func detectLANIPs() (string, []string) {
 			continue
 		}
 		addrs, _ := ifc.Addrs()
-		for _, a := range addrs {
-			ipn, ok := a.(*net.IPNet)
+		for _, ad := range addrs {
+			ipn, ok := ad.(*net.IPNet)
 			if !ok || !usableIP(ipn.IP) {
 				continue
 			}
@@ -542,152 +578,230 @@ func usableIP(ip net.IP) bool {
 	return ip4 != nil && !ip4.IsLoopback() && !ip4.IsLinkLocalUnicast() && !ip4.IsUnspecified()
 }
 
-// ---------------------------------------------------------------- summary
+// ---------------------------------------------------------------- http
 
-func buildSummary(port int, lanIP string, otherIPs []string, combined, files []*listFile, includeOptional bool) string {
+func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+	if p == "/" || p == "/favicon.ico" || strings.HasPrefix(p, "/api/") {
+		a.serveUI(w, r)
+		return
+	}
+
+	name := strings.TrimPrefix(p, "/")
+	a.mu.Lock()
+	f, ok := a.served[name]
+	a.mu.Unlock()
+
+	status := http.StatusOK
+	switch {
+	case !ok:
+		status = http.StatusNotFound
+		http.Error(w, "Not found. Only the Sonarr/Radarr list files are served here.", status)
+	case r.Method != http.MethodGet && r.Method != http.MethodHead:
+		status = http.StatusMethodNotAllowed
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "Method not allowed", status)
+	default:
+		h := w.Header()
+		h.Set("Content-Type", "application/json; charset=utf-8")
+		h.Set("Content-Length", fmt.Sprint(len(f.Body)))
+		h.Set("Cache-Control", "no-store")
+		h.Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(status)
+		if r.Method == http.MethodGet {
+			w.Write(f.Body)
+		}
+	}
+	a.record(r, name, status)
+}
+
+func (a *app) record(r *http.Request, name string, status int) {
+	client, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		client = r.RemoteAddr
+	}
+	agent := friendlyAgent(r.UserAgent())
+	now := time.Now()
+	if name == "" {
+		name = "/"
+	}
+
+	a.mu.Lock()
+	a.log = append(a.log, logEntry{now, client, r.Method, name, status, agent})
+	if len(a.log) > maxLog {
+		a.log = a.log[len(a.log)-maxLog:]
+	}
+	if status == http.StatusOK && r.Method == http.MethodGet {
+		a.lastFetch[name] = fetchInfo{now, client, agent}
+	}
+	a.mu.Unlock()
+	fmt.Printf("%s  %-15s  %s %s  %d  [%s]\n", now.Format("2006-01-02 15:04:05"), client, r.Method, name, status, agent)
+}
+
+func friendlyAgent(ua string) string {
+	l := strings.ToLower(ua)
+	switch {
+	case strings.Contains(l, "sonarr"):
+		return "Sonarr"
+	case strings.Contains(l, "radarr"):
+		return "Radarr"
+	case ua == "":
+		return "unknown"
+	case len(ua) > 40:
+		return ua[:40] + "..."
+	}
+	return ua
+}
+
+// serveUI serves the control panel and its API, to this computer only.
+func (a *app) serveUI(w http.ResponseWriter, r *http.Request) {
+	if !isLoopback(r.RemoteAddr) || !isLocalHost(r.Host) {
+		http.Error(w, "Not found. Only the Sonarr/Radarr list files are served here.", http.StatusNotFound)
+		a.record(r, strings.TrimPrefix(r.URL.Path, "/"), http.StatusNotFound)
+		return
+	}
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+
+	switch r.URL.Path {
+	case "/":
+		h.Set("Content-Type", "text/html; charset=utf-8")
+		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:")
+		io.WriteString(w, strings.Replace(uiHTML, "{{TOKEN}}", a.token, 1))
+	case "/favicon.ico":
+		h.Set("Content-Type", "image/svg+xml")
+		io.WriteString(w, faviconSVG)
+	case "/api/ping":
+		writeJSON(w, map[string]string{"app": appName, "version": appVersion, "dir": a.dir})
+	case "/api/state":
+		writeJSON(w, a.state())
+	case "/api/rescan", "/api/stop":
+		if r.Method != http.MethodPost || r.Header.Get("X-Token") != a.token {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		if r.URL.Path == "/api/rescan" {
+			a.rescan()
+			writeJSON(w, a.state())
+			return
+		}
+		writeJSON(w, map[string]bool{"stopped": true})
+		a.stopOnce.Do(func() {
+			go func() { time.Sleep(300 * time.Millisecond); close(a.stop) }()
+		})
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func isLoopback(remote string) bool {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// isLocalHost guards the panel against DNS-rebinding tricks.
+func isLocalHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+type listView struct {
+	Name      string     `json:"name"`
+	Path      string     `json:"path"`
+	Kind      listKind   `json:"kind"`
+	Group     string     `json:"group"`
+	Source    string     `json:"source"`
+	Count     int        `json:"count"`
+	Files     int        `json:"files"`
+	Warning   string     `json:"warning,omitempty"`
+	Optional  bool       `json:"optional"`
+	LastFetch *fetchInfo `json:"lastFetch"`
+}
+
+func (a *app) state() any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	view := func(fs []*listFile) []listView {
+		out := []listView{}
+		for _, f := range fs {
+			v := listView{f.Name, url.PathEscape(f.Name), f.Kind, f.Group, f.Source, len(f.Entries), f.Files, f.Warning, f.Optional, nil}
+			if lf, ok := a.lastFetch[f.Name]; ok {
+				v.LastFetch = &lf
+			}
+			out = append(out, v)
+		}
+		return out
+	}
+	logCopy := append([]logEntry{}, a.log...)
+	skips := append([]skipped{}, a.skips...)
+	return map[string]any{
+		"app": appName, "version": appVersion, "dir": a.dir, "port": a.port,
+		"lanIP": a.lanIP, "otherIPs": a.otherIPs, "scannedAt": a.scannedAt, "now": time.Now(),
+		"combined": view(a.combined), "files": view(a.files), "skipped": skips, "log": logCopy,
+	}
+}
+
+// summaryLocked is the text saved to list_urls.txt. Caller holds a.mu.
+func (a *app) summaryLocked() string {
 	var b strings.Builder
-	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
-	lanHost := lanIP
-	if lanHost == "" {
-		lanHost = "YOUR-PC-IP"
+	w := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
+	lan := a.lanIP
+	if lan == "" {
+		lan = "YOUR-PC-IP"
 	}
 	urls := func(f *listFile) {
 		p := url.PathEscape(f.Name)
-		w("  [This PC]  http://localhost:%d/%s", port, p)
-		w("  [Network]  http://%s:%d/%s", lanHost, port, p)
-		w("  [Docker]   http://host.docker.internal:%d/%s", port, p)
+		w("  [This PC]  http://localhost:%d/%s", a.port, p)
+		w("  [Network]  http://%s:%d/%s", lan, a.port, p)
+		w("  [Docker]   http://host.docker.internal:%d/%s", a.port, p)
 	}
-	bar := strings.Repeat("=", 74)
-
-	w(bar)
-	w(" SONARR / RADARR LIST SERVER is running on port %d", port)
-	w(bar)
+	label := map[string]string{groupMain: "main list", groupOptional: "optional list", groupBoth: "main + optional in one list"}
+	w("Sonarr / Radarr list URLs (ArrListServer, port %d)", a.port)
+	w("These only work while ArrListServer is running.")
+	w("  [This PC] = Sonarr/Radarr installed normally on this computer")
+	w("  [Network] = Sonarr/Radarr on another device or a NAS")
+	w("  [Docker]  = Sonarr/Radarr in Docker on this computer")
 	w("")
-	w("Each URL comes in three versions. Use the one that matches where")
-	w("Sonarr/Radarr runs:")
-	w("  [This PC]  Sonarr/Radarr installed normally on this same computer")
-	w("  [Network]  Sonarr/Radarr on another device or a NAS")
-	w("  [Docker]   Sonarr/Radarr in Docker on this computer")
-	if lanIP == "" {
+	w("==== COMBINED LISTS ====")
+	for _, c := range a.combined {
 		w("")
-		w("  NOTE: could not detect this computer's network IP. Replace YOUR-PC-IP")
-		w("  with it (Windows: run 'ipconfig', look for IPv4 Address).")
-	}
-	w("")
-	w("---- COMBINED LISTS (most people only need these two) " + strings.Repeat("-", 20))
-	for _, c := range combined {
-		w("")
-		title := "SONARR"
-		if c.Kind == radarr {
-			title = "RADARR"
-		}
-		extra := ""
-		if c.Kind == sonarr && hasOptional(files) {
-			if includeOptional {
-				extra = ", optional files included"
-			} else {
-				extra = ", optional files left out"
-			}
-		}
-		w("%s  %s  (%d %s, duplicates removed, from %s%s)", title, c.Name, len(c.Entries), unit(c.Kind, len(c.Entries)), c.Source, extra)
+		w("%s %s: %s (%d %s, duplicates removed)", strings.ToUpper(string(c.Kind)), label[c.Group], c.Name, len(c.Entries), unit(c.Kind, len(c.Entries)))
 		urls(c)
 	}
 	w("")
-	w("---- INDIVIDUAL FILES " + strings.Repeat("-", 52))
-	for _, f := range files {
+	w("==== INDIVIDUAL FILES ====")
+	for _, f := range a.files {
 		w("")
-		w("%s  %s  (%d %s)", strings.ToUpper(string(f.Kind)), displayName(f.Name, f.Source), len(f.Entries), unit(f.Kind, len(f.Entries)))
+		w("%s %s (%d %s)", strings.ToUpper(string(f.Kind)), f.Name, len(f.Entries), unit(f.Kind, len(f.Entries)))
 		urls(f)
 	}
-	if len(otherIPs) > 0 {
-		w("")
-		w("If the [Network] address doesn't work from your other device, this")
-		w("computer also has: %s (swap it in for %s)", strings.Join(otherIPs, ", "), lanHost)
-	}
 	w("")
-	w("---- WHERE TO PASTE " + strings.Repeat("-", 54))
-	w("")
-	w("SONARR: Settings > Import Lists > + > Custom List (under Advanced List)")
-	w("        > paste into \"List URL\".")
-	w("        Set \"Monitor\" to \"None\" FIRST, so it doesn't start searching for")
-	w("        thousands of episodes. Pick a Root Folder + Quality Profile, Save.")
-	w("RADARR: Settings > Lists > + > StevenLu Custom > paste into \"URL\", Save.")
-	w("")
-	w("THEN, in each app: System > Tasks > Import List Sync > click run (the")
-	w("circular arrows). Watch the request log in this window to see the fetch.")
-	w("")
-	w(bar)
-	w(" Leave this window open until Sonarr/Radarr have finished syncing,")
-	w(" then close it.")
-	w(bar)
+	w("Sonarr: Settings > Import Lists > + > Custom List > List URL (set Monitor to None first).")
+	w("Radarr: Settings > Lists > + > StevenLu Custom > URL.")
+	w("Then in each: System > Tasks > Import List Sync.")
 	return b.String()
 }
 
-// ---------------------------------------------------------------- http
-
-// startLogger prints log lines from a background goroutine, so a paused
-// console (e.g. text selected in a Windows console) never stalls a request.
-func startLogger() chan<- string {
-	ch := make(chan string, 1000)
-	go func() {
-		for line := range ch {
-			fmt.Println(line)
-		}
-	}()
-	return ch
+func unit(k listKind, n int) string {
+	if k == sonarr {
+		return plural(n, "show", "shows")
+	}
+	return plural(n, "movie", "movies")
 }
 
-func handler(served map[string]*listFile, logs chan<- string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		name := strings.TrimPrefix(r.URL.Path, "/")
-		f, ok := served[name]
-		status := http.StatusOK
-		switch {
-		case !ok:
-			status = http.StatusNotFound
-			http.Error(w, "Not found. Only the Sonarr/Radarr list files are served here.", status)
-		case r.Method != http.MethodGet && r.Method != http.MethodHead:
-			status = http.StatusMethodNotAllowed
-			w.Header().Set("Allow", "GET, HEAD")
-			http.Error(w, "Method not allowed", status)
-		default:
-			h := w.Header()
-			h.Set("Content-Type", "application/json; charset=utf-8")
-			h.Set("Content-Length", fmt.Sprint(len(f.Body)))
-			h.Set("Cache-Control", "no-store")
-			h.Set("X-Content-Type-Options", "nosniff")
-			w.WriteHeader(status)
-			if r.Method == http.MethodGet {
-				w.Write(f.Body)
-			}
-		}
-
-		client, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			client = r.RemoteAddr
-		}
-		ua := r.UserAgent()
-		if len(ua) > 40 {
-			ua = ua[:40] + "..."
-		}
-		what := name
-		if what == "" {
-			what = "/"
-		}
-		result := "sent"
-		if status != http.StatusOK {
-			result = fmt.Sprintf("REFUSED (%d)", status)
-		}
-		line := fmt.Sprintf("  %s  %-15s  %s %s  %s  [%s]", time.Now().Format("2006-01-02 15:04:05"), client, r.Method, what, result, ua)
-		select {
-		case logs <- line:
-		default: // console is stuck; drop the line rather than block
-		}
-	})
-}
-
-func pause() {
-	fmt.Println()
-	fmt.Print("Press Enter to close...")
-	stdin.ReadString('\n')
-}
+const faviconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#2563eb"/><path d="M8 11h16M8 16h16M8 21h10" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/></svg>`
